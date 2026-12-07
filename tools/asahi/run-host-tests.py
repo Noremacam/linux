@@ -761,6 +761,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('global-last-end', 'decay-subsumed', 'drop-turnaround',
                                    'no-hold-hysteresis', 'drop-busy-cap', 'unconditional-ctx-prev',
                                    'fixed-tick-cap'), []),
+    'g17-feed-burst-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-min-run', 'single-context', 'per-ctx-gap',
+                                   'shared-linger', 'short-bound-linger', 'count-subsumed',
+                                   'clip-overlap', 'per-ctx-bound', 'turnaround-on-pipelined'), []),
     'g17-command-inputs-tests.py': [([], PASS)]
         + mutations('--mutation', ('scan-without-sources', 'wait-on-covered', 'always-share'), []),
     'g17-inline-cross-engine-tests.py': [([], PASS)]

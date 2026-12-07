@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Host test for the G17 feed refill/turnaround detector.
 
-Extracts the production constants, `Detector` and `impl Detector` from
-`drivers/gpu/drm/asahi/g17/feed.rs` and verifies, with the firmware's 24 MHz
-command timestamps and again with a 1 GHz counter (the detector's thresholds
-are times, taken at `Detector::new(counter_hz)`):
+Extracts the production constants, `Sample`, `ContextRun`, `Tracker`, and
+`Detector` from `drivers/gpu/drm/asahi/g17/feed.rs` and verifies, with the
+firmware's 24 MHz command timestamps and again with a 1 GHz counter (the
+tracker's thresholds are times, taken at `Tracker::new(counter_hz)`):
 1. Passes carry their context id (`Feed::note_pass` in completion.rs).
-2. Existing GPU-bound (`2 ms / 40 us`, `8 ms / 1.7 ms`), refill-bound
-   (`20 us / 60 us`), and paced/short-streak invariants still hold.
+2. Existing GPU-bound (`2 ms / 40 us`, `8 ms / 1.7 ms`), sustained refill-bound
+   (`20 us / 60 us` past `FEED_MIN_RUN_PER_SEC`), and paced/short-streak
+   invariants hold.
 3. Medium depth-1 turnaround-exposed passes (`1.35 ms / 195 us` -> `78 us`)
    engage and hold the floor.
 4. Staggered two-queue depth-1 passes (`2.28 ms`, 180 us stagger so GPU-wide
@@ -53,28 +54,48 @@ def build_harness(mutation=None):
         'EWMA_WINDOW',
         'STREAK_ON',
         'STREAK_MAX',
-        'LINGER_NS',
+        'CONTEXT_SLOTS',
+        'FEED_MIN_RUN_PER_SEC',
+        'FEED_LINGER_NS',
+        'BOUND_LINGER_NS',
         'TURNAROUND_MAX_PASS_PER_SEC',
         'TURNAROUND_ENTER_DIV',
         'TURNAROUND_HOLD_DIV',
-        'CONTEXT_TRACKS',
         'OVERLAP_CONCURRENT_DIV',
     ):
         m = re.search(rf'^const {name}:[^;]+;', feed_src, re.MULTILINE)
         assert m, f'missing constant {name}'
         consts.append(m.group(0))
 
+    sample_enum = item(feed_src, 'enum Sample ')
+    ctx_run_struct = item(feed_src, 'struct ContextRun ')
+    ctx_run_impl = item(feed_src, 'impl ContextRun ')
+    tracker_struct = item(feed_src, 'struct Tracker ')
+    tracker_impl = item(feed_src, 'impl Tracker ')
     det_struct = item(feed_src, 'struct Detector ')
     det_impl = item(feed_src, 'impl Detector ')
 
-    code = '\n'.join(consts + [det_struct, det_impl])
+    code = '\n'.join(
+        consts
+        + [
+            '#[derive(Copy, Clone, Debug, PartialEq, Eq)]',
+            sample_enum,
+            '#[derive(Copy, Clone)]',
+            ctx_run_struct,
+            ctx_run_impl,
+            tracker_struct,
+            tracker_impl,
+            det_struct,
+            det_impl,
+        ]
+    )
 
     if mutation == 'global-last-end':
-        old = 'let ctx_prev = self.context_end[(context as usize) % CONTEXT_TRACKS]\n            .fetch_max(end, Ordering::AcqRel);'
+        old = 'let ctx_prev = if existing {\n            self.slots[index].last_end\n        } else {\n            0\n        };'
         assert old in code
         code = code.replace(old, 'let ctx_prev = global_prev;', 1)
     elif mutation == 'decay-subsumed':
-        old = 'if idle == 0 && busy == 0 {'
+        old = 'if end <= ctx_prev || (end <= global_prev && !concurrent_overlap) {'
         assert old in code
         code = code.replace(old, 'if false {', 1)
     elif mutation == 'drop-turnaround':
@@ -86,32 +107,40 @@ def build_harness(mutation=None):
         assert old in code
         code = code.replace(old, 'const TURNAROUND_HOLD_DIV: u64 = TURNAROUND_ENTER_DIV;', 1)
     elif mutation == 'drop-busy-cap':
-        old = 'busy_sum <= self.turnaround_busy_sum_ticks'
+        old = 'slot.busy <= self.turnaround_busy_sum_ticks'
         assert old in code
         code = code.replace(old, 'true', 1)
     elif mutation == 'unconditional-ctx-prev':
-        old = 'let prev = if start < global_prev && now < self.overlap_until.load(Ordering::Acquire) {\n            ctx_prev\n        } else {\n            global_prev\n        };'
+        old = 'let concurrent_overlap = start < global_prev && start < self.overlap_until;'
         assert old in code
-        code = code.replace(old, 'let prev = ctx_prev;', 1)
+        code = code.replace(old, 'let concurrent_overlap = true;', 1)
     elif mutation == 'fixed-tick-cap':
         old = 'counter_hz / TURNAROUND_MAX_PASS_PER_SEC'
         assert old in code
         code = code.replace(old, '24_000_000 / TURNAROUND_MAX_PASS_PER_SEC', 1)
 
     return f'''
-use std::sync::atomic::{{AtomicBool, AtomicU32, AtomicU64, Ordering}};
+use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
 
 {code}
 
-fn run(detector: &Detector, passes: u64, busy: u64, gap: u64) -> u64 {{
+fn note(tracker: &mut Tracker, detector: &Detector, context: u32, start: u64, end: u64, now: u64) {{
+    let sample = tracker.note(context, start, end, detector.wanted(now));
+    detector.record(sample, now);
+}}
+
+fn run(tracker: &mut Tracker, detector: &Detector, hz: u64, passes: u64, busy: u64, gap: u64) -> u64 {{
     let mut start = 1000;
     let mut now = 1_000_000;
+    let mut last_now = now;
+    let step_ns = (busy + gap) * 1_000_000_000 / hz;
     for _ in 0..passes {{
-        detector.note(0, start, start + busy, now);
+        note(tracker, detector, 0, start, start + busy, now);
+        last_now = now;
         start += busy + gap;
-        now += 1_000_000;
+        now += step_ns;
     }}
-    now
+    last_now
 }}
 
 fn check(hz: u64) {{
@@ -119,22 +148,24 @@ fn check(hz: u64) {{
 
     // 1. Existing GPU-bound cases remain bound and do not request a CPU floor.
     {{
-        let detector = Detector::new(hz);
-        let now = run(&detector, 16, hz / 500, hz / 25_000);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
+        let now = run(&mut tracker, &detector, hz, 16, hz / 500, hz / 25_000);
         assert!(detector.bound(now));
         assert!(!detector.wanted(now));
         assert!(detector.bound(now + 15_000_000));
-        assert!(!detector.bound(now + LINGER_NS));
+        assert!(!detector.bound(now + BOUND_LINGER_NS));
     }}
     {{
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz / 125;
         let gap = hz * 17 / 10_000;
         let step_ns = 9_700_000;
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..16 {{
-            detector.note(0, start, start + busy, now);
+            note(&mut tracker, &detector, 0, start, start + busy, now);
             start += busy + gap;
             now += step_ns;
         }}
@@ -142,64 +173,90 @@ fn check(hz: u64) {{
         assert!(detector.bound(last));
         assert!(!detector.wanted(last));
         assert!(detector.bound(last + 16_000_000));
-        assert!(detector.bound(last + LINGER_NS - 1));
-        assert!(!detector.bound(last + LINGER_NS));
+        assert!(detector.bound(last + BOUND_LINGER_NS - 1));
+        assert!(!detector.bound(last + BOUND_LINGER_NS));
     }}
 
-    // 2. Classic host-refill-bound small passes still request a CPU floor.
+    // 2. Classic host-refill-bound small passes stay quiet while short and boost past 8 ms.
     {{
-        let detector = Detector::new(hz);
-        let now = run(&detector, 16, hz / 50_000, hz / 16_667);
-        assert!(detector.wanted(now));
-        assert!(!detector.bound(now));
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
+        let busy = hz / 50_000;
+        let gap = hz / 16_667;
+        let step_ns = (busy + gap) * 1_000_000_000 / hz;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..20 {{
+            note(&mut tracker, &detector, 0, start, start + busy, now);
+            start += busy + gap;
+            now += step_ns;
+        }}
+        assert!(!detector.wanted(now - step_ns));
+        assert!(!detector.bound(now - step_ns));
+        for _ in 0..100 {{
+            note(&mut tracker, &detector, 0, start, start + busy, now);
+            start += busy + gap;
+            now += step_ns;
+        }}
+        let last = now - step_ns;
+        assert!(detector.wanted(last));
+        assert!(!detector.bound(last));
     }}
 
     // 3. Paced or short runs remain neither.
     {{
-        let detector = Detector::new(hz);
-        let now = run(&detector, 16, hz / 500, max_refill);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
+        let now = run(&mut tracker, &detector, hz, 16, hz / 500, max_refill);
         assert!(!detector.bound(now) && !detector.wanted(now));
-        let detector = Detector::new(hz);
-        let now = run(&detector, u64::from(STREAK_ON) - 1, hz / 500, 0);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
+        let now = run(&mut tracker, &detector, hz, u64::from(STREAK_ON) - 1, hz / 500, 0);
         assert!(!detector.bound(now) && !detector.wanted(now));
     }}
 
     // 4. Completely subsumed same-context completions must not decay EWMA sums.
     {{
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz / 1000;
         let gap = hz / 10_000;
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..12 {{
-            detector.note(5, start, start + busy, now);
+            note(&mut tracker, &detector, 5, start, start + busy, now);
             start += busy + gap;
             now += 1_100_000;
         }}
-        let idle_before = detector.idle.load(Ordering::Acquire);
-        let busy_before = detector.busy.load(Ordering::Acquire);
-        detector.note(5, start - busy - gap + 50, start - gap - 50, now + 1000);
-        assert_eq!(detector.idle.load(Ordering::Acquire), idle_before);
-        assert_eq!(detector.busy.load(Ordering::Acquire), busy_before);
+        let slot_before = tracker.slots.iter().find(|s| s.used && s.context == 5).copied().unwrap();
+        let global_idle_before = tracker.global_idle;
+        let global_busy_before = tracker.global_busy;
+        note(&mut tracker, &detector, 5, start - busy - gap + 50, start - gap - 50, now + 1000);
+        let slot_after = tracker.slots.iter().find(|s| s.used && s.context == 5).copied().unwrap();
+        assert_eq!(slot_after.idle, slot_before.idle);
+        assert_eq!(slot_after.busy, slot_before.busy);
+        assert_eq!(tracker.global_idle, global_idle_before);
+        assert_eq!(tracker.global_busy, global_busy_before);
     }}
 
     // 5. Medium depth-1 turnaround-exposed passes engage and hold the floor.
     {{
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz * 1350 / 1_000_000;
         let gap_unboosted = hz * 195 / 1_000_000;
         let gap_boosted = hz * 78 / 1_000_000;
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..16 {{
-            detector.note(1, start, start + busy, now);
+            note(&mut tracker, &detector, 1, start, start + busy, now);
             start += busy + gap_unboosted;
             now += 1_550_000;
         }}
         assert!(detector.wanted(now));
         assert!(!detector.bound(now));
         for _ in 0..32 {{
-            detector.note(1, start, start + busy, now);
+            note(&mut tracker, &detector, 1, start, start + busy, now);
             start += busy + gap_boosted;
             now += 1_430_000;
         }}
@@ -209,7 +266,8 @@ fn check(hz: u64) {{
 
     // 6. Staggered two-queue depth-1 passes engage and hold without masking.
     {{
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz * 2280 / 1_000_000;
         let gap_unboosted = hz * 165 / 1_000_000;
         let gap_boosted = hz * 72 / 1_000_000;
@@ -218,16 +276,16 @@ fn check(hz: u64) {{
         let mut s1 = s0 + stagger;
         let mut now = 1_000_000;
         for _ in 0..12 {{
-            detector.note(3, s0, s0 + busy, now);
-            detector.note(4, s1, s1 + busy, now + 180_000);
+            note(&mut tracker, &detector, 3, s0, s0 + busy, now);
+            note(&mut tracker, &detector, 4, s1, s1 + busy, now + 180_000);
             s0 += busy + gap_unboosted;
             s1 += busy + gap_unboosted;
             now += 2_450_000;
         }}
         assert!(detector.wanted(now));
         for _ in 0..40 {{
-            detector.note(3, s0, s0 + busy, now);
-            detector.note(4, s1, s1 + busy, now + 180_000);
+            note(&mut tracker, &detector, 3, s0, s0 + busy, now);
+            note(&mut tracker, &detector, 4, s1, s1 + busy, now + 180_000);
             s0 += busy + gap_boosted;
             s1 += busy + gap_boosted;
             now += 2_350_000;
@@ -239,19 +297,20 @@ fn check(hz: u64) {{
     // 7. Pipelined two-queue stream (0 us per-queue gap) stays GPU-bound,
     //    and transitioning from boosted to pipelined drops the floor cleanly.
     {{
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz * 1150 / 1_000_000;
         let gap_unboosted = hz * 180 / 1_000_000;
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..16 {{
-            detector.note(2, start, start + busy, now);
+            note(&mut tracker, &detector, 2, start, start + busy, now);
             start += busy + gap_unboosted;
             now += 1_330_000;
         }}
         assert!(detector.wanted(now));
         for _ in 0..48 {{
-            detector.note(2, start, start + busy, now);
+            note(&mut tracker, &detector, 2, start, start + busy, now);
             start += busy;
             now += 1_150_000;
         }}
@@ -271,12 +330,13 @@ fn check(hz: u64) {{
             (2, 1900),
             (2, 2100),
         ] {{
-            let detector = Detector::new(hz);
+            let mut tracker = Tracker::new(hz);
+            let detector = Detector::new();
             let pass = hz * pass_us / 1_000_000;
             let (mut start, mut now) = (1000u64, 1_000_000u64);
             for _ in 0..32 {{
                 for c in 0..contexts {{
-                    detector.note(c + 1, start, start + pass, now);
+                    note(&mut tracker, &detector, c + 1, start, start + pass, now);
                     start += pass;
                     now += pass_us * 1000;
                 }}
@@ -285,13 +345,14 @@ fn check(hz: u64) {{
             assert!(!detector.wanted(now), "expected !wanted for {{}}x{{}}us", contexts, pass_us);
         }}
         // Serial turn-taking with 10% hardware drain overlap stays GPU-bound.
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let pass = hz * 1000 / 1_000_000;
         let step = hz * 900 / 1_000_000;
         let (mut start, mut now) = (1000u64, 1_000_000u64);
         for _ in 0..32 {{
             for c in 0..2u32 {{
-                detector.note(c + 1, start, start + pass, now);
+                note(&mut tracker, &detector, c + 1, start, start + pass, now);
                 start += step;
                 now += 900_000;
             }}
@@ -299,14 +360,15 @@ fn check(hz: u64) {{
         assert!(detector.bound(now));
         assert!(!detector.wanted(now));
         // Concurrent staggered queues transitioning to serial back-to-back drop the floor.
-        let detector = Detector::new(hz);
+        let mut tracker = Tracker::new(hz);
+        let detector = Detector::new();
         let busy = hz * 2280 / 1_000_000;
         let gap = hz * 165 / 1_000_000;
         let stagger = hz * 180 / 1_000_000;
         let (mut s0, mut s1, mut now) = (1000u64, 1000u64 + stagger, 1_000_000u64);
         for _ in 0..12 {{
-            detector.note(3, s0, s0 + busy, now);
-            detector.note(4, s1, s1 + busy, now + 180_000);
+            note(&mut tracker, &detector, 3, s0, s0 + busy, now);
+            note(&mut tracker, &detector, 4, s1, s1 + busy, now + 180_000);
             s0 += busy + gap;
             s1 += busy + gap;
             now += 2_450_000;
@@ -316,7 +378,7 @@ fn check(hz: u64) {{
         let serial_pass = hz * 1000 / 1_000_000;
         for _ in 0..32 {{
             for c in [3u32, 4u32] {{
-                detector.note(c, start, start + serial_pass, now);
+                note(&mut tracker, &detector, c, start, start + serial_pass, now);
                 start += serial_pass;
                 now += 1_000_000;
             }}
@@ -352,7 +414,7 @@ def main():
     )
     args = parser.parse_args()
     src = build_harness(args.mutation)
-    rustc = os.environ.get('HOSTRUSTC', 'rustc')
+    rustc = os.environ.get('HOSTRUSTC') or os.environ.get('RUSTC', 'rustc')
     with tempfile.TemporaryDirectory(prefix='g17-feed-') as td:
         rs = Path(td) / 'test.rs'
         exe = Path(td) / 'test'
